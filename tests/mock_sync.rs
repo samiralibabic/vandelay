@@ -1056,11 +1056,21 @@ fn batched_email_export_retries_only_blob_not_found_peers_with_latest_state() {
         .create();
     let retry = server
         .mock("POST", api)
-        .match_body(Matcher::AllOf(vec![
-            Matcher::Regex("Email/import".into()),
-            Matcher::Regex("\\\"e2\\\"".into()),
-            Matcher::Regex("ifInState\\\":\\\"s1".into()),
-        ]))
+        .match_body(Matcher::Json(json!({
+            "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+            "methodCalls": [["Email/import", {
+                "accountId": "w",
+                "ifInState": "s1",
+                "emails": {
+                    "e2": {
+                        "blobId": "UP2",
+                        "mailboxIds": {"t1": true},
+                        "keywords": {},
+                        "receivedAt": "2020-01-01T00:00:00Z"
+                    }
+                }
+            }, "i"]]
+        })))
         .with_body(
             json!({"methodResponses":[["Email/import", {
                 "accountId":"w", "oldState":"s1", "newState":"s2",

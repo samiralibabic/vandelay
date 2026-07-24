@@ -497,10 +497,14 @@ fn parse_batch_response(
             "Email/import response accountId does not match the target account",
         ));
     }
-    if method.args.get("oldState").and_then(Value::as_str) != Some(expected) {
-        return Err(JmapError::malformed(
-            "Email/import response oldState does not match ifInState",
-        ));
+    match method.args.get("oldState") {
+        Some(Value::Null) => {}
+        Some(Value::String(old_state)) if old_state == expected => {}
+        _ => {
+            return Err(JmapError::malformed(
+                "Email/import response oldState does not match ifInState",
+            ));
+        }
     }
     let new_state = method
         .args
@@ -601,7 +605,6 @@ fn validate_creation_id(
 mod tests {
     use super::*;
     use crate::jmap::request::{MethodCall, Response};
-    use crate::sync::MAX_EMAIL_IMPORT_BATCH_SIZE;
 
     fn response(name: &str, args: Value) -> Response {
         Response {
@@ -688,6 +691,47 @@ mod tests {
     }
 
     #[test]
+    fn batch_response_accepts_old_state_null_but_still_accounts_for_every_id() {
+        let success = parse_batch_response(
+            "w",
+            "s0",
+            &ids(&["e1", "e2"]),
+            &response(
+                "Email/import",
+                json!({
+                    "accountId": "w",
+                    "oldState": null,
+                    "newState": "s1",
+                    "created": {"e1": {"id": "E1"}, "e2": {"id": "E2"}},
+                    "notCreated": null,
+                }),
+            ),
+        )
+        .unwrap();
+        assert_eq!(success.created, ids(&["e1", "e2"]));
+        assert_eq!(success.new_state, "s1");
+
+        let missing = parse_batch_response(
+            "w",
+            "s0",
+            &ids(&["e1", "e2"]),
+            &response(
+                "Email/import",
+                json!({
+                    "accountId": "w",
+                    "oldState": null,
+                    "newState": "s1",
+                    "created": {"e1": {"id": "E1"}},
+                    "notCreated": null,
+                }),
+            ),
+        );
+        assert!(
+            matches!(missing, Err(JmapError::Malformed(message)) if message.contains("omitted"))
+        );
+    }
+
+    #[test]
     fn batch_response_rejects_missing_unexpected_and_duplicate_ids() {
         let missing = parse_batch_response(
             "w",
@@ -762,21 +806,6 @@ mod tests {
         assert_eq!(item["mailboxIds"], Value::Object(mailbox_ids));
         assert_eq!(item["keywords"], Value::Object(keywords));
         assert_eq!(item["receivedAt"], "2020-02-03T04:05:06Z");
-    }
-
-    #[test]
-    fn configured_batch_boundaries_keep_all_rows() {
-        let rows: Vec<usize> = (0..=MAX_EMAIL_IMPORT_BATCH_SIZE).collect();
-        assert_eq!(
-            rows.chunks(1).map(|chunk| chunk.len()).collect::<Vec<_>>(),
-            vec![1; MAX_EMAIL_IMPORT_BATCH_SIZE + 1]
-        );
-        assert_eq!(
-            rows.chunks(MAX_EMAIL_IMPORT_BATCH_SIZE)
-                .map(|chunk| chunk.len())
-                .collect::<Vec<_>>(),
-            vec![MAX_EMAIL_IMPORT_BATCH_SIZE, 1]
-        );
     }
 }
 
