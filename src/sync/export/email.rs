@@ -498,7 +498,7 @@ fn parse_batch_response(
         ));
     }
     match method.args.get("oldState") {
-        Some(Value::Null) => {}
+        None | Some(Value::Null) => {}
         Some(Value::String(old_state)) if old_state == expected => {}
         _ => {
             return Err(JmapError::malformed(
@@ -691,7 +691,7 @@ mod tests {
     }
 
     #[test]
-    fn batch_response_accepts_old_state_null_but_still_accounts_for_every_id() {
+    fn batch_response_accepts_absent_or_null_old_state_with_strict_accounting() {
         let success = parse_batch_response(
             "w",
             "s0",
@@ -728,6 +728,41 @@ mod tests {
         );
         assert!(
             matches!(missing, Err(JmapError::Malformed(message)) if message.contains("omitted"))
+        );
+
+        let omitted_success = parse_batch_response(
+            "w",
+            "s0",
+            &ids(&["e1"]),
+            &response(
+                "Email/import",
+                json!({
+                    "accountId": "w",
+                    "newState": "s1",
+                    "created": {"e1": {"id": "E1"}},
+                    "notCreated": null,
+                }),
+            ),
+        )
+        .unwrap();
+        assert_eq!(omitted_success.created, ids(&["e1"]));
+
+        let omitted = parse_batch_response(
+            "w",
+            "s0",
+            &ids(&["e1", "e2"]),
+            &response(
+                "Email/import",
+                json!({
+                    "accountId": "w",
+                    "newState": "s1",
+                    "created": {"e1": {"id": "E1"}},
+                    "notCreated": null,
+                }),
+            ),
+        );
+        assert!(
+            matches!(omitted, Err(JmapError::Malformed(message)) if message.contains("omitted"))
         );
     }
 
