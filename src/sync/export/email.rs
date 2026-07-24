@@ -138,20 +138,20 @@ pub fn reconcile(
 /// state to use as the first `ifInState` precondition. This is deliberately a
 /// read-only request and is called before any export reconciliation can write.
 pub(super) fn require_empty_target(net: &Net) -> Result<String, JmapError> {
+    let initial_state = get_email_state(net)?;
     let mut req = Request::new();
     req.call(
         "Email/query",
-        json!({ "accountId": net.account, "limit": 1 }),
+        json!({
+            "accountId": net.account,
+            "calculateTotal": true,
+            "limit": 0,
+        }),
         "q",
-    );
-    req.call(
-        "Email/get",
-        json!({ "accountId": net.account, "ids": [] }),
-        "g",
     );
     req.fits(&net.limits)?;
     let response = req.send(&net.client, &net.api)?;
-    if response.method_responses.len() != 2 {
+    if response.method_responses.len() != 1 {
         return Err(JmapError::malformed(
             "Email clean-target guard returned an unexpected number of method responses",
         ));
@@ -163,21 +163,55 @@ pub(super) fn require_empty_target(net: &Net) -> Result<String, JmapError> {
             "Email clean-target guard did not return Email/query",
         ));
     }
-    let ids = query
+    if query.args.get("accountId").and_then(Value::as_str) != Some(&net.account) {
+        return Err(JmapError::malformed(
+            "Email clean-target guard query response accountId does not match the target account",
+        ));
+    }
+    let total = query
         .args
-        .get("ids")
-        .and_then(Value::as_array)
-        .ok_or_else(|| JmapError::malformed("Email/query guard response has no ids array"))?;
-    if !ids.is_empty() {
+        .get("total")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| JmapError::malformed("Email/query guard response has no total"))?;
+    if total != 0 {
         return Err(JmapError::malformed(
             "batched Email/import requires an empty target Email account",
         ));
     }
-    let get = response.by_call_id("g")?;
-    check_method_error(get)?;
-    if get.name != "Email/get" {
+    let final_state = get_email_state(net)?;
+    if final_state != initial_state {
         return Err(JmapError::malformed(
-            "Email clean-target guard did not return Email/get",
+            "Email state changed while checking that the target Email account is empty",
+        ));
+    }
+
+    Ok(final_state)
+}
+
+fn get_email_state(net: &Net) -> Result<String, JmapError> {
+    let mut req = Request::new();
+    req.call(
+        "Email/get",
+        json!({ "accountId": net.account, "ids": [] }),
+        "g",
+    );
+    req.fits(&net.limits)?;
+    let response = req.send(&net.client, &net.api)?;
+    if response.method_responses.len() != 1 {
+        return Err(JmapError::malformed(
+            "Email state read returned an unexpected number of method responses",
+        ));
+    }
+    let get = response.first()?;
+    check_method_error(get)?;
+    if get.name != "Email/get" || get.call_id != "g" {
+        return Err(JmapError::malformed(
+            "Email state read did not return Email/get",
+        ));
+    }
+    if get.args.get("accountId").and_then(Value::as_str) != Some(&net.account) {
+        return Err(JmapError::malformed(
+            "Email state response accountId does not match the target account",
         ));
     }
     get.args
@@ -241,44 +275,22 @@ fn reconcile_batched(
                 batch.len()
             );
         }
-        let items = upload_batch(batch, &mut uploader)?;
         if net.dry_run {
+            let _ = upload_batch(batch, &mut uploader)?;
             counts.created += batch.len() as u64;
             continue;
         }
-
-        let outcome = send_batch_import(net, &items, &state)?;
-        counts.created += outcome.created.len() as u64;
-        state = outcome.new_state;
-
-        if !outcome.blob_not_found.is_empty() {
-            if logger.enabled(LEVEL_PROGRESS) {
-                eprintln!(
-                    "Email/import batch {}/{}: retrying {} blobNotFound email(s)",
-                    index + 1,
-                    total_batches,
-                    outcome.blob_not_found.len()
-                );
-            }
-            let retry: Vec<BatchEmail> = batch
-                .iter()
-                .filter(|email| outcome.blob_not_found.contains(&email.cid))
-                .cloned()
-                .collect();
-            for email in &retry {
-                uploader.invalidate(email.row.blob_local_id);
-            }
-            let retry_items = upload_batch(&retry, &mut uploader)?;
-            let retry_outcome = send_batch_import(net, &retry_items, &state)?;
-            if !retry_outcome.blob_not_found.is_empty() {
-                return Err(Error::Partial(
-                    "Email/import still returned blobNotFound after a targeted re-upload"
-                        .to_owned(),
-                ));
-            }
-            counts.created += retry_outcome.created.len() as u64;
-            state = retry_outcome.new_state;
-        }
+        import_fitting_batch(
+            net,
+            batch,
+            &mut uploader,
+            &mut state,
+            counts,
+            logger,
+            index + 1,
+            total_batches,
+            true,
+        )?;
     }
 
     Ok(Plan::default())
@@ -323,11 +335,121 @@ fn upload_batch(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
+fn import_fitting_batch(
+    net: &Net,
+    batch: &[BatchEmail],
+    uploader: &mut Uploader<'_>,
+    state: &mut String,
+    counts: &mut TypeCounts,
+    logger: &Logger,
+    batch_number: usize,
+    total_batches: usize,
+    allow_blob_retry: bool,
+) -> Result<(), Error> {
+    let items = upload_batch(batch, uploader)?;
+    if !batch_request_fits(net, &items, state)? {
+        if batch.len() == 1 {
+            return Err(Error::Partial(
+                "a single Email/import item exceeds the server maxSizeRequest".to_owned(),
+            ));
+        }
+        if logger.enabled(LEVEL_PROGRESS) {
+            eprintln!(
+                "Email/import batch {batch_number}/{total_batches}: splitting {} email(s) to fit maxSizeRequest",
+                batch.len()
+            );
+        }
+        let mid = batch.len() / 2;
+        import_fitting_batch(
+            net,
+            &batch[..mid],
+            uploader,
+            state,
+            counts,
+            logger,
+            batch_number,
+            total_batches,
+            allow_blob_retry,
+        )?;
+        return import_fitting_batch(
+            net,
+            &batch[mid..],
+            uploader,
+            state,
+            counts,
+            logger,
+            batch_number,
+            total_batches,
+            allow_blob_retry,
+        );
+    }
+
+    let outcome = send_batch_import(net, &items, state)?;
+    counts.created += outcome.created.len() as u64;
+    *state = outcome.new_state;
+    if outcome.blob_not_found.is_empty() {
+        return Ok(());
+    }
+    if !allow_blob_retry {
+        return Err(Error::Partial(
+            "Email/import still returned blobNotFound after a targeted re-upload".to_owned(),
+        ));
+    }
+    if logger.enabled(LEVEL_PROGRESS) {
+        eprintln!(
+            "Email/import batch {batch_number}/{total_batches}: retrying {} blobNotFound email(s)",
+            outcome.blob_not_found.len()
+        );
+    }
+    let retry: Vec<BatchEmail> = batch
+        .iter()
+        .filter(|email| outcome.blob_not_found.contains(&email.cid))
+        .cloned()
+        .collect();
+    for email in &retry {
+        uploader.invalidate(email.row.blob_local_id);
+    }
+    import_fitting_batch(
+        net,
+        &retry,
+        uploader,
+        state,
+        counts,
+        logger,
+        batch_number,
+        total_batches,
+        false,
+    )
+}
+
+fn batch_request_fits(net: &Net, items: &[(String, Value)], state: &str) -> Result<bool, Error> {
+    let (request, _) = build_batch_request(net, items, state)?;
+    match request.fits(&net.limits) {
+        Ok(()) => Ok(true),
+        Err(JmapError::RequestTooLarge) => Ok(false),
+        Err(error) => Err(Error::from(error)),
+    }
+}
+
 fn send_batch_import(
     net: &Net,
     items: &[(String, Value)],
     state: &str,
 ) -> Result<ImportOutcome, Error> {
+    let (req, expected) = build_batch_request(net, items, state)?;
+    req.fits(&net.limits).map_err(Error::from)?;
+    let response = req
+        .send_no_retry(&net.client, &net.api)
+        .map_err(Error::from)?;
+    parse_batch_response(&net.account, state, &expected, &response).map_err(Error::from)
+}
+
+fn build_batch_request(
+    net: &Net,
+    items: &[(String, Value)],
+    state: &str,
+) -> Result<(Request, HashSet<String>), Error> {
     let mut expected = HashSet::with_capacity(items.len());
     let mut emails = Map::new();
     for (cid, item) in items {
@@ -349,11 +471,7 @@ fn send_batch_import(
         }),
         "i",
     );
-    req.fits(&net.limits).map_err(Error::from)?;
-    let response = req
-        .send_no_retry(&net.client, &net.api)
-        .map_err(Error::from)?;
-    parse_batch_response(&net.account, state, &expected, &response).map_err(Error::from)
+    Ok((req, expected))
 }
 
 fn parse_batch_response(
@@ -392,6 +510,7 @@ fn parse_batch_response(
         .ok_or_else(|| JmapError::malformed("Email/import response has no newState"))?;
 
     let created = match method.args.get("created") {
+        Some(Value::Null) => None,
         Some(value) => Some(
             value
                 .as_object()
@@ -400,6 +519,7 @@ fn parse_batch_response(
         None => None,
     };
     let not_created = match method.args.get("notCreated") {
+        Some(Value::Null) => None,
         Some(value) => Some(
             value
                 .as_object()
@@ -518,6 +638,53 @@ mod tests {
         assert_eq!(outcome.created, ids(&["e1"]));
         assert_eq!(outcome.blob_not_found, ids(&["e2"]));
         assert_eq!(outcome.new_state, "s1");
+    }
+
+    #[test]
+    fn batch_response_accepts_not_created_null_for_successes() {
+        let outcome = parse_batch_response(
+            "w",
+            "s0",
+            &ids(&["e1", "e2"]),
+            &response(
+                "Email/import",
+                json!({
+                    "accountId": "w",
+                    "oldState": "s0",
+                    "newState": "s1",
+                    "created": {"e1": {"id": "E1"}, "e2": {"id": "E2"}},
+                    "notCreated": null,
+                }),
+            ),
+        )
+        .unwrap();
+        assert_eq!(outcome.created, ids(&["e1", "e2"]));
+        assert!(outcome.blob_not_found.is_empty());
+    }
+
+    #[test]
+    fn batch_response_accepts_created_null_when_every_item_lacks_a_blob() {
+        let outcome = parse_batch_response(
+            "w",
+            "s0",
+            &ids(&["e1", "e2"]),
+            &response(
+                "Email/import",
+                json!({
+                    "accountId": "w",
+                    "oldState": "s0",
+                    "newState": "s0",
+                    "created": null,
+                    "notCreated": {
+                        "e1": {"type": "blobNotFound"},
+                        "e2": {"type": "blobNotFound"},
+                    },
+                }),
+            ),
+        )
+        .unwrap();
+        assert!(outcome.created.is_empty());
+        assert_eq!(outcome.blob_not_found, ids(&["e1", "e2"]));
     }
 
     #[test]

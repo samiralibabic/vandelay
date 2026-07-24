@@ -152,15 +152,16 @@ pub fn run(common: CommonConfig, config: ExportConfig) -> Result<Summary, Error>
         dry_run: ctx.dry_run(),
     };
 
-    // This read-only guard must precede work_list and every reconciliation
-    // phase, as those phases may create target objects.
-    let initial_email_state = if config.email_batch_size > 1 {
+    let work = work_list(&ctx.conn, &config, &connected, &logger);
+
+    // This read-only guard must precede every reconciliation phase that could
+    // write an Email, but does not run when Email is not part of this export.
+    let initial_email_state = if config.email_batch_size > 1 && work.contains(&ObjectType::Email) {
         Some(email::require_empty_target(&net).map_err(Error::from)?)
     } else {
         None
     };
 
-    let work = work_list(&ctx.conn, &config, &connected, &logger);
     let mut maps = Maps::default();
     let mut summary = Summary::default();
     let mut dry_rows: Vec<(&'static str, u64, u64, u64)> = Vec::new();

@@ -29,6 +29,10 @@ fn tmp() -> PathBuf {
 }
 
 fn session_body(base: &str) -> String {
+    session_body_with_max_request(base, 10_000_000)
+}
+
+fn session_body_with_max_request(base: &str, max_size_request: u64) -> String {
     json!({
         "apiUrl": format!("{base}/jmap/api"),
         "uploadUrl": format!("{base}/jmap/upload/{{accountId}}/"),
@@ -36,7 +40,7 @@ fn session_body(base: &str) -> String {
         "capabilities": { "urn:ietf:params:jmap:core": {
             "maxObjectsInGet": 500, "maxObjectsInSet": 500, "maxCallsInRequest": 16,
             "maxConcurrentRequests": 4, "maxConcurrentUpload": 4,
-            "maxSizeRequest": 10000000, "maxSizeUpload": 50000000
+            "maxSizeRequest": max_size_request, "maxSizeUpload": 50000000
         } },
         "accounts": { "w": { "name": "alice",
             "accountCapabilities": { "urn:ietf:params:jmap:mail": {} } } }
@@ -842,14 +846,22 @@ fn batched_email_export_keeps_duplicate_message_ids_and_metadata_in_one_call() {
         .mock("GET", "/.well-known/jmap")
         .with_body(session_body(&base))
         .create();
+    let guard_states = server
+        .mock("POST", api)
+        .match_body(Matcher::Regex("Email/get".into()))
+        .with_body(
+            json!({"methodResponses":[["Email/get",
+                {"accountId":"w", "list":[], "notFound":[], "state":"s0"}, "g"]]})
+            .to_string(),
+        )
+        .expect(2)
+        .create();
     let guard = server
         .mock("POST", api)
         .match_body(Matcher::Regex("Email/query".into()))
         .with_body(
-            json!({"methodResponses":[
-                ["Email/query", {"accountId":"w", "ids":[]}, "q"],
-                ["Email/get", {"accountId":"w", "list":[], "notFound":[], "state":"s0"}, "g"]
-            ]})
+            json!({"methodResponses":[["Email/query",
+                {"accountId":"w", "ids":[], "total":0}, "q"]]})
             .to_string(),
         )
         .expect(1)
@@ -923,6 +935,7 @@ fn batched_email_export_keeps_duplicate_message_ids_and_metadata_in_one_call() {
         .unwrap();
     assert_eq!(email.created, 2);
     assert_eq!(email.failed, 0);
+    guard_states.assert();
     guard.assert();
     upload.assert();
     imports.assert();
@@ -962,14 +975,22 @@ fn batched_email_export_retries_only_blob_not_found_peers_with_latest_state() {
         .mock("GET", "/.well-known/jmap")
         .with_body(session_body(&base))
         .create();
+    let _guard_states = server
+        .mock("POST", api)
+        .match_body(Matcher::Regex("Email/get".into()))
+        .with_body(
+            json!({"methodResponses":[["Email/get",
+                {"accountId":"w", "list":[], "notFound":[], "state":"s0"}, "g"]]})
+            .to_string(),
+        )
+        .expect(2)
+        .create();
     let _guard = server
         .mock("POST", api)
         .match_body(Matcher::Regex("Email/query".into()))
         .with_body(
-            json!({"methodResponses":[
-                ["Email/query", {"accountId":"w", "ids":[]}, "q"],
-                ["Email/get", {"accountId":"w", "list":[], "notFound":[], "state":"s0"}, "g"]
-            ]})
+            json!({"methodResponses":[["Email/query",
+                {"accountId":"w", "ids":[], "total":0}, "q"]]})
             .to_string(),
         )
         .create();
@@ -1049,6 +1070,16 @@ fn batched_email_export_retries_only_blob_not_found_peers_with_latest_state() {
         )
         .expect(1)
         .create();
+    let no_retry_with_successful_peer = server
+        .mock("POST", api)
+        .match_body(Matcher::AllOf(vec![
+            Matcher::Regex("Email/import".into()),
+            Matcher::Regex("\\\"e1\\\"".into()),
+            Matcher::Regex("\\\"e2\\\"".into()),
+            Matcher::Regex("ifInState\\\":\\\"s1".into()),
+        ]))
+        .expect(0)
+        .create();
 
     let mut config = export_cfg_objects(&base, vec![ObjectType::Mailbox, ObjectType::Email]);
     config.email_batch_size = 2;
@@ -1064,6 +1095,7 @@ fn batched_email_export_retries_only_blob_not_found_peers_with_latest_state() {
     upload2.assert();
     initial.assert();
     retry.assert();
+    no_retry_with_successful_peer.assert();
     let _ = std::fs::remove_file(&archive);
 }
 
@@ -1089,14 +1121,22 @@ fn batched_email_export_refuses_a_nonempty_target_before_writes() {
         .mock("GET", "/.well-known/jmap")
         .with_body(session_body(&base))
         .create();
+    let initial_state = server
+        .mock("POST", api)
+        .match_body(Matcher::Regex("Email/get".into()))
+        .with_body(
+            json!({"methodResponses":[["Email/get",
+                {"accountId":"w", "list":[], "notFound":[], "state":"s0"}, "g"]]})
+            .to_string(),
+        )
+        .expect(1)
+        .create();
     let guard = server
         .mock("POST", api)
         .match_body(Matcher::Regex("Email/query".into()))
         .with_body(
-            json!({"methodResponses":[
-                ["Email/query", {"accountId":"w", "ids":["already-there"]}, "q"],
-                ["Email/get", {"accountId":"w", "list":[], "notFound":[], "state":"s0"}, "g"]
-            ]})
+            json!({"methodResponses":[["Email/query",
+                {"accountId":"w", "ids":[], "total":1}, "q"]]})
             .to_string(),
         )
         .expect(1)
@@ -1115,9 +1155,272 @@ fn batched_email_export_refuses_a_nonempty_target_before_writes() {
     config.email_batch_size = 2;
     let result = sync::export::run(common(&archive), config);
     assert!(result.is_err(), "a nonempty Email target must be refused");
+    initial_state.assert();
     guard.assert();
     no_upload.assert();
     no_writes.assert();
+    let _ = std::fs::remove_file(&archive);
+}
+
+#[test]
+fn batched_email_export_refuses_a_state_change_during_empty_target_guard() {
+    let mut server = mockito::Server::new();
+    let base = server.url();
+    let api = "/jmap/api";
+    let archive = tmp();
+    {
+        let conn = db::init::open(&archive).unwrap();
+        let blob =
+            db::blobs::intern_blob(&conn, b"Message-ID: <interleave@h>\r\n\r\nbody").unwrap();
+        conn.execute(
+            "INSERT INTO emails (blob_id,received_at,mailbox_ids,keywords)
+             VALUES (?1,'2020-01-01T00:00:00Z','[]','[]')",
+            rusqlite::params![blob],
+        )
+        .unwrap();
+    }
+
+    let _root = server.mock("GET", "/").with_status(404).create();
+    let _wk = server
+        .mock("GET", "/.well-known/jmap")
+        .with_body(session_body(&base))
+        .create();
+    let initial_state = server
+        .mock("POST", api)
+        .match_body(Matcher::Regex("Email/get".into()))
+        .with_body(
+            json!({"methodResponses":[["Email/get",
+                {"accountId":"w", "list":[], "notFound":[], "state":"s0"}, "g"]]})
+            .to_string(),
+        )
+        .expect(1)
+        .create();
+    let query = server
+        .mock("POST", api)
+        .match_body(Matcher::Regex("Email/query".into()))
+        .with_body(
+            json!({"methodResponses":[["Email/query",
+                {"accountId":"w", "ids":[], "total":0}, "q"]]})
+            .to_string(),
+        )
+        .expect(1)
+        .create();
+    let final_state = server
+        .mock("POST", api)
+        .match_body(Matcher::Regex("Email/get".into()))
+        .with_body(
+            json!({"methodResponses":[["Email/get",
+                {"accountId":"w", "list":[], "notFound":[], "state":"s1"}, "g"]]})
+            .to_string(),
+        )
+        .expect(1)
+        .create();
+    let no_upload = server
+        .mock("POST", Matcher::Regex("/jmap/upload/".into()))
+        .expect(0)
+        .create();
+    let no_writes = server
+        .mock("POST", api)
+        .match_body(Matcher::Regex("Mailbox/set|Email/import".into()))
+        .expect(0)
+        .create();
+
+    let mut config = export_cfg_objects(&base, vec![ObjectType::Email]);
+    config.email_batch_size = 2;
+    assert!(sync::export::run(common(&archive), config).is_err());
+    initial_state.assert();
+    query.assert();
+    final_state.assert();
+    no_upload.assert();
+    no_writes.assert();
+    let _ = std::fs::remove_file(&archive);
+}
+
+#[test]
+fn batched_email_guard_is_skipped_when_email_is_not_in_the_work_list() {
+    let mut server = mockito::Server::new();
+    let base = server.url();
+    let api = "/jmap/api";
+    let archive = tmp();
+    {
+        let conn = db::init::open(&archive).unwrap();
+        let blob = db::blobs::intern_blob(&conn, b"Message-ID: <excluded@h>\r\n\r\nbody").unwrap();
+        conn.execute(
+            "INSERT INTO emails (blob_id,received_at,mailbox_ids,keywords)
+             VALUES (?1,'2020-01-01T00:00:00Z','[]','[]')",
+            rusqlite::params![blob],
+        )
+        .unwrap();
+    }
+
+    let _root = server.mock("GET", "/").with_status(404).create();
+    let _wk = server
+        .mock("GET", "/.well-known/jmap")
+        .with_body(session_body(&base))
+        .create();
+    let no_email_guard = server
+        .mock("POST", api)
+        .match_body(Matcher::Regex("Email/get|Email/query".into()))
+        .expect(0)
+        .create();
+
+    let mut config = export_cfg_objects(&base, vec![ObjectType::Mailbox]);
+    config.email_batch_size = 2;
+    let summary = sync::export::run(common(&archive), config).expect("export without Email");
+    assert!(summary.per_type.is_empty());
+    no_email_guard.assert();
+    let _ = std::fs::remove_file(&archive);
+}
+
+#[test]
+fn batched_email_export_splits_requests_to_fit_and_chains_states() {
+    let mut server = mockito::Server::new();
+    let base = server.url();
+    let api = "/jmap/api";
+    let archive = tmp();
+    {
+        let conn = db::init::open(&archive).unwrap();
+        conn.execute(
+            "INSERT INTO mailboxes (id,name,parent_id,role) VALUES (1,'Inbox',NULL,'inbox')",
+            [],
+        )
+        .unwrap();
+        let keyword = format!("k{}", "x".repeat(260));
+        for n in 1..=2 {
+            let blob = db::blobs::intern_blob(
+                &conn,
+                format!("Message-ID: <split-{n}@h>\r\n\r\nbody").as_bytes(),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO emails (blob_id,received_at,mailbox_ids,keywords)
+                 VALUES (?1,'2020-01-01T00:00:00Z','[1]',?2)",
+                rusqlite::params![blob, json!([keyword]).to_string()],
+            )
+            .unwrap();
+        }
+    }
+
+    let _root = server.mock("GET", "/").with_status(404).create();
+    let _wk = server
+        .mock("GET", "/.well-known/jmap")
+        .with_body(session_body_with_max_request(&base, 700))
+        .create();
+    let guard_states = server
+        .mock("POST", api)
+        .match_body(Matcher::Regex("Email/get".into()))
+        .with_body(
+            json!({"methodResponses":[["Email/get",
+                {"accountId":"w", "list":[], "notFound":[], "state":"s0"}, "g"]]})
+            .to_string(),
+        )
+        .expect(2)
+        .create();
+    let guard = server
+        .mock("POST", api)
+        .match_body(Matcher::Regex("Email/query".into()))
+        .with_body(
+            json!({"methodResponses":[["Email/query",
+                {"accountId":"w", "ids":[], "total":0}, "q"]]})
+            .to_string(),
+        )
+        .expect(1)
+        .create();
+    let _mq = server
+        .mock("POST", api)
+        .match_body(Matcher::Regex("Mailbox/query".into()))
+        .with_body(
+            json!({"methodResponses":[["Mailbox/query", {"accountId":"w", "ids":["t1"]}, "q"]]})
+                .to_string(),
+        )
+        .expect_at_least(1)
+        .create();
+    let _mq_empty = server
+        .mock("POST", api)
+        .match_body(Matcher::AllOf(vec![
+            Matcher::Regex("Mailbox/query".into()),
+            Matcher::Regex("anchor".into()),
+        ]))
+        .with_body(
+            json!({"methodResponses":[["Mailbox/query", {"accountId":"w", "ids":[]}, "q"]]})
+                .to_string(),
+        )
+        .create();
+    let _mg = server
+        .mock("POST", api)
+        .match_body(Matcher::Regex("Mailbox/get".into()))
+        .with_body(
+            json!({"methodResponses":[["Mailbox/get", {"accountId":"w", "list":[
+                {"id":"t1", "name":"Inbox", "role":"inbox", "parentId":null,
+                 "myRights":{"mayDelete":true}}
+            ], "notFound":[]}, "g"]]})
+            .to_string(),
+        )
+        .expect_at_least(1)
+        .create();
+    let uploads = server
+        .mock("POST", Matcher::Regex("/jmap/upload/".into()))
+        .with_body(json!({"blobId":"UP"}).to_string())
+        .expect(2)
+        .create();
+    let no_oversized_send = server
+        .mock("POST", api)
+        .match_body(Matcher::AllOf(vec![
+            Matcher::Regex("Email/import".into()),
+            Matcher::Regex("\\\"e1\\\"".into()),
+            Matcher::Regex("\\\"e2\\\"".into()),
+        ]))
+        .expect(0)
+        .create();
+    let import_e1 = server
+        .mock("POST", api)
+        .match_body(Matcher::AllOf(vec![
+            Matcher::Regex("Email/import".into()),
+            Matcher::Regex("\\\"e1\\\"".into()),
+            Matcher::Regex("ifInState\\\":\\\"s0".into()),
+        ]))
+        .with_body(
+            json!({"methodResponses":[["Email/import", {
+                "accountId":"w", "oldState":"s0", "newState":"s1",
+                "created":{"e1":{"id":"E1"}}, "notCreated":null
+            }, "i"]]})
+            .to_string(),
+        )
+        .expect(1)
+        .create();
+    let import_e2 = server
+        .mock("POST", api)
+        .match_body(Matcher::AllOf(vec![
+            Matcher::Regex("Email/import".into()),
+            Matcher::Regex("\\\"e2\\\"".into()),
+            Matcher::Regex("ifInState\\\":\\\"s1".into()),
+        ]))
+        .with_body(
+            json!({"methodResponses":[["Email/import", {
+                "accountId":"w", "oldState":"s1", "newState":"s2",
+                "created":{"e2":{"id":"E2"}}, "notCreated":null
+            }, "i"]]})
+            .to_string(),
+        )
+        .expect(1)
+        .create();
+
+    let mut config = export_cfg_objects(&base, vec![ObjectType::Mailbox, ObjectType::Email]);
+    config.email_batch_size = 2;
+    let summary = sync::export::run(common(&archive), config).expect("split batch export");
+    let email = summary
+        .per_type
+        .iter()
+        .find(|(ty, _)| *ty == "Email")
+        .map(|(_, counts)| counts)
+        .unwrap();
+    assert_eq!(email.created, 2);
+    guard_states.assert();
+    guard.assert();
+    uploads.assert();
+    no_oversized_send.assert();
+    import_e1.assert();
+    import_e2.assert();
     let _ = std::fs::remove_file(&archive);
 }
 
