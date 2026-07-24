@@ -21,7 +21,9 @@ use crate::jmap::session::{Limits, Session};
 use crate::jmap::wire::JmapId;
 use crate::logging::{LEVEL_DEFAULT, Logger};
 use crate::sync::import_jmap::mapping::{BlobUpload, TargetResolver};
-use crate::sync::{CommonConfig, Context, ExportConfig, Summary, TypeCounts};
+use crate::sync::{
+    CommonConfig, Context, ExportConfig, MAX_EMAIL_IMPORT_BATCH_SIZE, Summary, TypeCounts,
+};
 use crate::types::ObjectType;
 
 const EXPORT_ORDER: [ObjectType; 10] = [
@@ -132,6 +134,11 @@ fn has_rows(conn: &Connection, ty: ObjectType) -> bool {
 }
 
 pub fn run(common: CommonConfig, config: ExportConfig) -> Result<Summary, Error> {
+    if config.email_batch_size == 0 || config.email_batch_size > MAX_EMAIL_IMPORT_BATCH_SIZE {
+        return Err(Error::Usage(format!(
+            "email batch size must be between 1 and {MAX_EMAIL_IMPORT_BATCH_SIZE}"
+        )));
+    }
     let logger = common.logger;
     let ctx = Context::open(common, &config.connect)?;
     let connected = connect::prepare(&ctx, &config.connect)?;
@@ -143,6 +150,14 @@ pub fn run(common: CommonConfig, config: ExportConfig) -> Result<Summary, Error>
         limits: connected.limits,
         session: connected.session.clone(),
         dry_run: ctx.dry_run(),
+    };
+
+    // This read-only guard must precede work_list and every reconciliation
+    // phase, as those phases may create target objects.
+    let initial_email_state = if config.email_batch_size > 1 {
+        Some(email::require_empty_target(&net).map_err(Error::from)?)
+    } else {
+        None
     };
 
     let work = work_list(&ctx.conn, &config, &connected, &logger);
@@ -165,10 +180,15 @@ pub fn run(common: CommonConfig, config: ExportConfig) -> Result<Summary, Error>
             &logger,
             &mut counts,
             &mut dry_rows,
+            config.email_batch_size,
+            initial_email_state.as_deref(),
         );
         let plan = match res {
             Ok(p) => p,
             Err(e) => {
+                if *ty == ObjectType::Email && config.email_batch_size > 1 {
+                    return Err(e);
+                }
                 logger.warn(&format!("type {} aborted: {e}", ty.jmap_name()));
                 counts.failed += 1;
                 Plan::default()
@@ -292,6 +312,8 @@ fn reconcile_type(
     logger: &Logger,
     counts: &mut TypeCounts,
     dry_rows: &mut Vec<(&'static str, u64, u64, u64)>,
+    email_batch_size: usize,
+    initial_email_state: Option<&str>,
 ) -> Result<Plan, Error> {
     let plan = match ty {
         ObjectType::Mailbox | ObjectType::FileNode => {
@@ -308,7 +330,15 @@ fn reconcile_type(
         ObjectType::ContactCard | ObjectType::CalendarEvent => {
             uidtype::reconcile(ctx, net, ty, maps, counts, logger)
         }
-        ObjectType::Email => email::reconcile(ctx, net, maps, counts, logger),
+        ObjectType::Email => email::reconcile(
+            ctx,
+            net,
+            maps,
+            counts,
+            logger,
+            email_batch_size,
+            initial_email_state,
+        ),
     }?;
 
     if ctx.dry_run() {

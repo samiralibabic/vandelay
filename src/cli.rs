@@ -25,7 +25,9 @@ use crate::sync::import_imap::{ImapAuth, ImapImportConfig};
 use crate::sync::import_maildir::MaildirImportConfig;
 use crate::sync::import_managesieve::{ManageSieveAuth, ManageSieveImportConfig};
 use crate::sync::import_takeout::TakeoutImportConfig;
-use crate::sync::{CommonConfig, ConnectConfig, ExportConfig, ImportConfig};
+use crate::sync::{
+    CommonConfig, ConnectConfig, ExportConfig, ImportConfig, MAX_EMAIL_IMPORT_BATCH_SIZE,
+};
 use crate::types::{ObjectType, parse_object_list};
 
 #[derive(Parser)]
@@ -339,6 +341,14 @@ struct ExportArgs {
 
     #[arg(long, help = "Skip the interactive --prune confirmation")]
     yes: bool,
+
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = 1,
+        help = "Emails per Email/import request (1..=500; values over 1 require an empty target Email account)"
+    )]
+    email_batch_size: usize,
 
     #[command(flatten)]
     global: GlobalArgs,
@@ -850,6 +860,11 @@ fn resolve_imap_auth(
 }
 
 fn resolve_export(args: ExportArgs) -> Result<Action, Error> {
+    if args.email_batch_size == 0 || args.email_batch_size > MAX_EMAIL_IMPORT_BATCH_SIZE {
+        return Err(Error::Usage(format!(
+            "--email-batch-size must be between 1 and {MAX_EMAIL_IMPORT_BATCH_SIZE}"
+        )));
+    }
     let common = common_config(&args.global, args.archive);
     let auth = resolve_auth(
         args.auth_basic.as_deref(),
@@ -870,6 +885,7 @@ fn resolve_export(args: ExportArgs) -> Result<Action, Error> {
             objects,
             prune: args.prune,
             yes: args.yes,
+            email_batch_size: args.email_batch_size,
         },
     ))
 }
@@ -1360,5 +1376,86 @@ mod tests {
         let bearer: Option<String> = Some("t".to_owned());
         let auth = resolve_auth(None, None, Some(&bearer)).unwrap();
         assert!(matches!(auth, Auth::Bearer { token } if token == "t"));
+    }
+
+    #[test]
+    fn export_email_batch_size_defaults_and_accepts_the_cap() {
+        let base = [
+            "vandelay",
+            "export",
+            "--url",
+            "https://example.test",
+            "--auth-basic",
+            "alice",
+            "--auth-password",
+            "pw",
+            "--account-id",
+            "account",
+            "archive.sqlite",
+        ];
+        let default = Cli::try_parse_from(base).unwrap().resolve().unwrap();
+        assert!(matches!(
+            default,
+            Action::Export(
+                _,
+                ExportConfig {
+                    email_batch_size: 1,
+                    ..
+                }
+            )
+        ));
+
+        let capped = Cli::try_parse_from([
+            "vandelay",
+            "export",
+            "--url",
+            "https://example.test",
+            "--auth-basic",
+            "alice",
+            "--auth-password",
+            "pw",
+            "--account-id",
+            "account",
+            "--email-batch-size",
+            "500",
+            "archive.sqlite",
+        ])
+        .unwrap()
+        .resolve()
+        .unwrap();
+        assert!(matches!(
+            capped,
+            Action::Export(
+                _,
+                ExportConfig {
+                    email_batch_size: MAX_EMAIL_IMPORT_BATCH_SIZE,
+                    ..
+                }
+            )
+        ));
+    }
+
+    #[test]
+    fn export_email_batch_size_rejects_zero_and_values_over_the_cap() {
+        for size in ["0", "501"] {
+            let result = Cli::try_parse_from([
+                "vandelay",
+                "export",
+                "--url",
+                "https://example.test",
+                "--auth-basic",
+                "alice",
+                "--auth-password",
+                "pw",
+                "--account-id",
+                "account",
+                "--email-batch-size",
+                size,
+                "archive.sqlite",
+            ])
+            .unwrap()
+            .resolve();
+            assert!(matches!(result, Err(Error::Usage(_))), "size {size}");
+        }
     }
 }

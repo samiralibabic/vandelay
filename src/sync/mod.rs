@@ -69,7 +69,10 @@ pub struct ExportConfig {
     pub objects: Option<Vec<ObjectType>>,
     pub prune: bool,
     pub yes: bool,
+    pub email_batch_size: usize,
 }
+
+pub const MAX_EMAIL_IMPORT_BATCH_SIZE: usize = 500;
 
 #[derive(Debug, Default, Clone)]
 pub struct TypeCounts {

@@ -102,6 +102,12 @@ impl Request {
         let value = client.post_json(api_url, &self.envelope())?;
         Response::parse(value)
     }
+
+    /// Send exactly once for non-idempotent JMAP methods.
+    pub fn send_no_retry(&self, client: &HttpClient, api_url: &str) -> Result<Response, JmapError> {
+        let value = client.post_json_no_retry(api_url, &self.envelope())?;
+        Response::parse(value)
+    }
 }
 
 #[derive(Debug)]

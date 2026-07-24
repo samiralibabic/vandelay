@@ -202,6 +202,16 @@ impl HttpClient {
             .map_err(|e| JmapError::Malformed(format!("response is not valid json: {e}")))
     }
 
+    /// Send a JSON POST exactly once. This is for non-idempotent methods where
+    /// retrying after an ambiguous transport failure could duplicate writes.
+    pub fn post_json_no_retry(&self, url: &str, body: &Value) -> Result<Value, JmapError> {
+        let payload = serde_json::to_vec(body)?;
+        let raw =
+            self.execute_no_retry(Kind::Api, url, Some(&payload), Some("application/json"))?;
+        serde_json::from_slice(&raw)
+            .map_err(|e| JmapError::Malformed(format!("response is not valid json: {e}")))
+    }
+
     pub fn upload(
         &self,
         upload_url: &str,
@@ -360,6 +370,43 @@ impl HttpClient {
                     }
                 },
             }
+        }
+    }
+
+    fn execute_no_retry(
+        &self,
+        kind: Kind,
+        url: &str,
+        body: Option<&[u8]>,
+        content_type: Option<&str>,
+    ) -> Result<Vec<u8>, JmapError> {
+        self.inner.rate_limit.cooldown().wait();
+        let attempt = {
+            let _r = self.acquire_requests();
+            let _u = if matches!(kind, Kind::Upload) {
+                self.acquire_uploads()
+            } else {
+                None
+            };
+            self.one_attempt(url, body, content_type)
+        };
+        match attempt {
+            Attempt::Ok { status, body, .. } if (200..300).contains(&status) => {
+                self.inner.rate_limit.on_success();
+                Ok(body)
+            }
+            Attempt::Ok { status, body, .. } => match self.status_disposition(status, &body) {
+                StatusOutcome::Auth => Err(JmapError::Auth(format!(
+                    "server returned {status}: {}",
+                    truncate(&body)
+                ))),
+                StatusOutcome::RequestTooLarge => Err(JmapError::RequestTooLarge),
+                StatusOutcome::Fatal | StatusOutcome::Retryable => Err(JmapError::HttpStatus {
+                    status,
+                    body: truncate(&body),
+                }),
+            },
+            Attempt::Transport(err) => Err(err),
         }
     }
 
@@ -721,6 +768,34 @@ mod tests {
             !matches!(err, JmapError::SingleObjectTooLarge(_)),
             "expected the call to proceed to transport (got SingleObjectTooLarge): {err:?}"
         );
+    }
+
+    #[test]
+    fn no_retry_json_post_attempts_a_retryable_status_once() {
+        let mut server = mockito::Server::new();
+        let once = server
+            .mock("POST", "/api")
+            .with_status(503)
+            .with_body("unavailable")
+            .expect(1)
+            .create();
+        let client = HttpClient::new(
+            Auth::Bearer {
+                token: "t".to_owned(),
+            },
+            RetryPolicy::new(5),
+            false,
+        );
+
+        let err = client
+            .post_json_no_retry(
+                &format!("{}/api", server.url()),
+                &serde_json::json!({ "x": 1 }),
+            )
+            .unwrap_err();
+        assert!(matches!(err, JmapError::HttpStatus { status: 503, .. }));
+        assert_eq!(client.retries_observed(), 0);
+        once.assert();
     }
 
     #[test]
